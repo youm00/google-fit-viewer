@@ -35,6 +35,9 @@ table{border-collapse:collapse;width:100%;white-space:nowrap}
 th,td{padding:5px 8px;border-bottom:1px solid var(--bd);text-align:right}
 th:first-child,td:first-child{text-align:left}
 .miss td{color:var(--mu);opacity:.75}
+tbody tr[data-n]{cursor:pointer}
+tr.det td{white-space:normal;text-align:left;background:var(--bg)}
+.det .li{flex-wrap:wrap}
 th{position:sticky;top:0;background:var(--sf);font-size:12px;color:var(--mu)}
 canvas{width:100%;display:block;touch-action:pan-y}
 .sel{min-height:22px;font-weight:700}
@@ -73,7 +76,9 @@ const WORKER = 'https://fit-viewer-auth.youm00.workers.dev';
 const REDIRECT = 'https://youm00.github.io/google-fit-viewer/';
 const DPATH = '/daily.json';
 const HPATH = '/history.json';   // Google Takeout から作った過去データ(任意)
-const LS = {a: 'fitdbx_access', r: 'fitdbx_refresh', x: 'fitdbx_expiry', c: 'fit_daily_cache', h: 'fit_hist_cache'};
+const SPATH = '/sessions.json';   // Google Takeout の運動セッション(任意)
+const APATH = '/sessions_app.json';   // Android アプリが記録した運動セッション(任意)
+const LS = {a: 'fitdbx_access', r: 'fitdbx_refresh', x: 'fitdbx_expiry', c: 'fit_daily_cache', h: 'fit_hist_cache', s: 'fit_sess_cache'};
 const $ = id => document.getElementById(id);
 const WK = ['日', '月', '火', '水', '木', '金', '土'];
 const DAY = 86400000;
@@ -106,7 +111,7 @@ async function exchange(code) {
   saveTok(r.d);
 }
 function logout() {
-  [LS.a, LS.r, LS.x, LS.c, LS.h].forEach(k => localStorage.removeItem(k));
+  [LS.a, LS.r, LS.x, LS.c, LS.h, LS.s].forEach(k => localStorage.removeItem(k));
   rows = []; showLogin();
 }
 async function token(force) {
@@ -141,8 +146,9 @@ async function download(path) {
 // ---------- データ ----------
 let rows = [];   // 古い順
 let updated = '';
-const S = {tab: 'list', metric: 'steps', days: 90, gm: 0, gran: 'day', sel: null, wdays: 90, wsel: null, ly: -1, lm: 0};   // ly: -1 = 最新の年, 0 = 全期間 / lm: 0 = 全月
+const S = {tab: 'list', metric: 'steps', days: 90, gm: 0, gran: 'day', sel: null, wdays: 90, wm: 0, wsel: null, open: null, ly: -1, lm: 0};   // ly: -1 = 最新の年, 0 = 全期間 / lm: 0 = 全月
 let G = null, WP = [], W0 = 0, WT = 1;
+let AR = 1, ARn = 0, SM = new Map(), SM_LOADED = false;   // 活動カロリーの補正比 / 運動セッション(日ごと)
 
 let histN = 0;   // 過去データ(history.json)だけから表示している日数
 function setData(text, htext) {
@@ -164,13 +170,55 @@ function setData(text, htext) {
     if (r.b != null) { carry = r.b; r.b2 = r.b; r.bc = false; }
     else { r.b2 = carry; r.bc = carry != null; }
   }
+  // 活動カロリーの推定: 実測のない日は「(総消費 − 基礎代謝) × 補正比」。
+  // 補正比は、実測と総消費・基礎代謝がそろう日の「実測 ÷ (総消費 − 基礎代謝)」の中央値。今日は途中の値なので除く
+  const td = todayNum(), rat = [];
+  for (const r of rows) if (r.a != null && r.t != null && r.b2 != null && r.n < td && r.t - r.b2 > 100 && r.a > 0) rat.push(r.a / (r.t - r.b2));
+  rat.sort((a, b) => a - b);
+  const mid = rat.length >> 1;
+  AR = rat.length >= 7 ? Math.min(Math.max(rat.length % 2 ? rat[mid] : (rat[mid - 1] + rat[mid]) / 2, 0.3), 1.5) : 1;
+  ARn = rat.length;
+  for (const r of rows) r.ae = (r.a == null && r.t != null && r.b2 != null && r.n < td && r.t - r.b2 > 0) ? (r.t - r.b2) * AR : null;
+}
+
+// ---------- 運動セッション ----------
+const WL = {WALKING: 'ウォーキング', RUNNING: 'ランニング', BIKING: 'サイクリング', HIKING: 'ハイキング', SWIMMING: 'スイミング', ON_FOOT: '徒歩', OTHER: 'その他'};
+const hmj = ms => { const d = new Date(ms); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+const durText = ms => { const m = Math.round(ms / 60000); return m >= 60 ? Math.floor(m / 60) + '時間' + (m % 60) + '分' : m + '分'; };
+function setSessions(texts) {
+  const m = new Map(), seen = new Set();
+  SM_LOADED = false;
+  for (const tx of texts) {
+    if (!tx) continue;
+    try {
+      const o = JSON.parse(tx);
+      if (Array.isArray(o.sessions)) SM_LOADED = true;
+      for (const w of (o.sessions || [])) {
+        if (w.f == null || seen.has(w.f)) continue;
+        seen.add(w.f);
+        const d = new Date(w.f), n = Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY);
+        if (!m.has(n)) m.set(n, []);
+        m.get(n).push(w);
+      }
+    } catch (e) { /* 壊れていれば無視 */ }
+  }
+  for (const a of m.values()) a.sort((x, y) => x.f - y.f);
+  SM = m;
+}
+function detailHtml(ss) {
+  if (!SM_LOADED) return '<div class="note">運動セッションの履歴(sessions.json)が読み込めていません。</div>';
+  if (!ss.length) return '<div>運動セッション: なし</div>';
+  return '<div><b>運動セッション(' + ss.length + '件)</b></div>' + ss.map(w =>
+    '<div class="li"><span>' + hmj(w.f) + '〜' + hmj(w.t) + '  ' + (WL[w.y] || w.y) + '(' + durText(w.t - w.f) + ')</span><span>' +
+    (w.c ? '消費 ' : '活動 ') + fInt(w.k) + ' kcal ・ ' + fKm(w.m) + ' km ・ ' + fInt(w.s) + '歩' + (w.h != null ? ' ・ ハートP ' + fInt(w.h) : '') + '</span></div>').join('') +
+    (ss.some(w => w.c) ? '<div class="note">「消費」は基礎代謝を含む Fit の値、「活動」は基礎代謝を除いた値です。</div>' : '');
 }
 
 const MET = {
   steps: {l: '歩数', u: '歩', get: r => r.s, fmt: fInt, sum: 1, note: '歩数が記録されていない日は、棒が出ず、平均にも含みません。'},
   distance: {l: '移動距離', u: 'km', get: r => r.m == null ? null : r.m / 1000, fmt: v => v.toFixed(2), sum: 1, note: '距離が記録されていない日は、棒が出ず、平均にも含みません。'},
   total: {l: '総消費', u: 'kcal', get: r => r.t, fmt: fInt, sum: 1, note: '総消費カロリーは、基礎代謝と活動の合計です。'},
-  active: {l: '活動カロリー', u: 'kcal', get: r => r.a, fmt: fInt, sum: 1, note: '活動カロリーは、2026-10-03 より前は記録がありません。'},
+  active: {l: '活動カロリー', u: 'kcal', get: r => r.a != null ? r.a : r.ae, fmt: fInt, sum: 1, note: '活動カロリーの実測は 2026-10-03 からです。それより前は、総消費から基礎代謝を引いた推定値です。'},
   basal: {l: '基礎代謝', u: 'kcal/日', get: r => r.b2, fmt: fInt, line: 1, note: '基礎代謝は、記録のない日は直前の値を引き継いでいます。'}
 };
 
@@ -185,8 +233,9 @@ function buildGraph() {
     if (re < end) end = re;
   }
   const all = [];
-  const estOk = S.metric === 'steps' || S.metric === 'distance';   // 推定値(タイムライン)があるのは歩数・距離だけ
-  for (const r of rows) { if (r.n > end) continue; const v = m.get(r); if (v != null) all.push([r.n, v, !!r.e && estOk]); }
+  // 推定値の日(歩数・距離はタイムライン、活動カロリーは総消費から)
+  const isEst = r => S.metric === 'steps' || S.metric === 'distance' ? !!r.e : S.metric === 'active' ? (r.a == null && r.ae != null) : false;
+  for (const r of rows) { if (r.n > end) continue; const v = m.get(r); if (v != null) all.push([r.n, v, isEst(r)]); }
   const start = rs != null ? rs : S.days === 0 ? (all.length ? all[0][0] : end) : today - S.days;
   const inR = all.filter(e => e[0] >= start);
   const total = Math.max(end - start + 1, 1);
@@ -325,13 +374,22 @@ function renderList() {
     '</select> 月: <select data-d="lm"' + (y === 0 ? ' disabled' : '') + '>' + opt(0, '全月', mo) +
     Array.from({length: 12}, (_, i) => opt(i + 1, (i + 1) + '月', mo)).join('') + '</select></div>';
   if (!sh.length) { el.innerHTML = pick + '<p class="note">この期間のデータがありません</p>'; return; }
-  const tr = [...sh].reverse().map(r => r.miss ? '<tr class="miss"><td>' + dl(r.n, true) + '</td>' + '<td>-</td>'.repeat(6) + '</tr>' : '<tr><td>' + dl(r.n, true) + '</td><td>' + (r.e ? '約' : '') + fInt(r.s) + '</td><td>' + (r.e ? '約' : '') + fKm(r.m) +
-    '</td><td>' + fInt(r.t) + '</td><td>' + fInt(r.a) + '</td><td>' + fInt(r.b2) + (r.bc ? '※' : '') + '</td><td>' + f1(r.w) + '</td></tr>').join('');
+  const tr = [...sh].reverse().map(r => {
+    const ss = SM.get(r.n) || [];
+    const sess = ss.length ? ss.length + '回(' + durText(ss.reduce((a, w) => a + (w.t - w.f), 0)) + ')' : '-';
+    const cells = r.miss ? '<td>-</td>'.repeat(6)
+      : '<td>' + (r.e ? '約' : '') + fInt(r.s) + '</td><td>' + (r.e ? '約' : '') + fKm(r.m) + '</td><td>' + fInt(r.t) +
+        '</td><td>' + (r.a == null && r.ae != null ? '約' + fInt(r.ae) : fInt(r.a)) + '</td><td>' + fInt(r.b2) + (r.bc ? '※' : '') + '</td><td>' + f1(r.w) + '</td>';
+    let row = '<tr' + (r.miss ? ' class="miss"' : '') + ' data-n="' + r.n + '"><td>' + dl(r.n, true) + '</td>' + cells + '<td>' + sess + '</td></tr>';
+    if (S.open === r.n) row += '<tr class="det"><td colspan="8">' + detailHtml(ss) + '</td></tr>';
+    return row;
+  }).join('');
   el.innerHTML = pick + '<div class="note">' + sh.length + '日分 ' + dl(sh[0].n, true) + ' 〜 ' + dl(sh[sh.length - 1].n, true) +
     (sh.length !== full.length ? '(全' + full.length + '日分)' : '') +
-    '<br>基礎代謝の「※」は、その日の記録がなく直前の値を表示しています。今日の総消費は途中の値です。<br>灰色の行は、記録のない日です(歩数ゼロ、または記録なし)。' +
+    '<br>基礎代謝の「※」は、その日の記録がなく直前の値を表示しています。今日の総消費は途中の値です。<br>灰色の行は、記録のない日です(歩数ゼロ、または記録なし)。<br>行をタップすると、その日の運動セッションが見られます。' +
+    (rows.some(r => r.ae != null) ? '<br>活動の「約」は、総消費から基礎代謝を引いて補正した推定値です。' : '') +
     (rows.some(r => r.e) ? '<br>歩数・距離の「約」は、Google マップのタイムラインからの推定値です。' : '') + '</div>' +
-    '<div class="card tw"><table><thead><tr><th>日付</th><th>歩数</th><th>距離 km</th><th>総消費 kcal</th><th>活動 kcal</th><th>基礎代謝 kcal</th><th>体重 kg</th></tr></thead><tbody>' + tr + '</tbody></table></div>';
+    '<div class="card tw"><table><thead><tr><th>日付</th><th>歩数</th><th>距離 km</th><th>総消費 kcal</th><th>活動 kcal</th><th>基礎代謝 kcal</th><th>体重 kg</th><th>運動</th></tr></thead><tbody>' + tr + '</tbody></table></div>';
 }
 
 // ---------- 画面: グラフ ----------
@@ -350,7 +408,9 @@ function renderGraph() {
   const list = [...G.pts].reverse().slice(0, 150);
   h += '<div class="sel" id="gsel"></div><div class="card"><canvas id="gc" style="height:280px"></canvas></div>' +
     '<div class="note">破線は期間全体の平均です。今日は途中の値のため、除いています。' +
-    (G.pts.some(p => p.est) ? '<br>薄い棒は、Google マップのタイムラインからの推定値(または、それを含む週・月)です。平均・合計にも含みます。' : '') + '</div>' +
+    (G.pts.some(p => p.est) ? (S.metric === 'active'
+      ? '<br>薄い棒は、総消費から基礎代謝を引いて補正した推定値(または、それを含む週・月)です。平均・合計にも含みます。補正比は ' + AR.toFixed(2) + '(実測のある' + ARn + '日の中央値)です。'
+      : '<br>薄い棒は、Google マップのタイムラインからの推定値(または、それを含む週・月)です。平均・合計にも含みます。') : '') + '</div>' +
     '<div class="card"><h3>' + m.l + 'の集計</h3>' +
     '<div>平均: ' + m.fmt(G.avg) + ' ' + m.u + '(1日あたり)</div>' +
     '<div>最大: ' + m.fmt(G.mx.v) + ' ' + m.u + '(' + dl(G.mx.d, true) + ')</div>' +
@@ -374,12 +434,22 @@ function drawGraph() {
 
 // ---------- 画面: 体重 ----------
 function renderWeight() {
-  const today = todayNum(), cut = S.wdays === 0 ? -Infinity : today - (S.wdays - 1);
-  WP = rows.filter(r => r.w != null && r.n >= cut).map(r => ({from: r.n, span: 1, v: r.w, label: dl(r.n, true)}));
-  const sel = '<div class="row">期間: <select data-d="w">' + [[30, '30日'], [90, '90日'], [180, '180日'], [0, '全期間']].map(a => opt(a[0], a[1], S.wdays)).join('') + '</select></div>';
+  const today = todayNum();
+  const wy = [...new Set(rows.filter(r => r.w != null).map(r => dd(r.n).getUTCFullYear()))].sort((a, b) => b - a);
+  if (S.wdays < 0 && !wy.includes(-S.wdays)) S.wdays = 90;
+  let cut = S.wdays === 0 ? -Infinity : today - (S.wdays - 1), hi = Infinity;
+  if (S.wdays < 0) {   // 年(・月)を選んだとき
+    const y = -S.wdays;
+    cut = Math.round(Date.UTC(y, S.wm ? S.wm - 1 : 0, 1) / DAY);
+    hi = Math.round(Date.UTC(y, S.wm ? S.wm : 12, 0) / DAY);
+  }
+  WP = rows.filter(r => r.w != null && r.n >= cut && r.n <= hi).map(r => ({from: r.n, span: 1, v: r.w, label: dl(r.n, true)}));
+  const sel = '<div class="row">期間: <select data-d="w">' + [[30, '30日'], [90, '90日'], [180, '180日'], [0, '全期間']].concat(wy.map(y => [-y, y + '年'])).map(a => opt(a[0], a[1], S.wdays)).join('') +
+    '</select> 月: <select data-d="wm"' + (S.wdays < 0 ? '' : ' disabled') + '>' + opt(0, '全月', S.wdays < 0 ? S.wm : 0) +
+    Array.from({length: 12}, (_, i) => opt(i + 1, (i + 1) + '月', S.wdays < 0 ? S.wm : 0)).join('') + '</select></div>';
   if (!WP.length) { $('t-weight').innerHTML = sel + '<p class="note">この期間の体重のデータがありません</p>'; return; }
   const first = WP[0], last = WP[WP.length - 1];
-  W0 = first.from; WT = today - W0 + 1;
+  W0 = first.from; WT = Math.max((S.wdays < 0 ? Math.min(today, hi) : today) - W0 + 1, 1);
   const vs = WP.map(p => p.v);
   const recs = [...WP].reverse().map((p, i, a) => '<div class="li"><span>' + p.label + '</span><span>' + f1(p.v) +
     ' kg <span class="note" style="display:inline-block;width:56px;text-align:right">' + (i < a.length - 1 ? signed(p.v - a[i + 1].v) : '') + '</span></span></div>').join('');
@@ -401,7 +471,7 @@ function drawWeight() {
 
 // ---------- 全体 ----------
 function renderAll() {
-  $('info').textContent = rows.length ? '更新: ' + (updated ? updated.slice(0, 16).replace('T', ' ') : '-') + '(Android アプリが送信した時刻)' + (histN ? ' ・ 過去データ(Google Takeout)' + histN + '日分を含む' : '') : '';
+  $('info').textContent = rows.length ? '更新: ' + (updated ? updated.slice(0, 16).replace('T', ' ') : '-') + '(Android アプリが送信した時刻)' + (histN ? ' ・ 過去データ(Google Takeout)' + histN + '日分を含む' : '') + (SM_LOADED ? ' ・ 運動セッション' + [...SM.values()].reduce((a, v) => a + v.length, 0) + '件' : '') : '';
   S.sel = null; S.wsel = null;
   renderList(); renderGraph(); renderWeight();
 }
@@ -417,11 +487,16 @@ async function refresh() {
     const text = await download(DPATH);
     let htext = null;
     try { htext = await download(HPATH); } catch (e) { /* 過去データが取れなくても続ける */ }
+    let st = null, at = null;   // 運動セッション(無くてもよい)
+    try { st = await download(SPATH); } catch (e) { /* 取れなくても続ける */ }
+    try { at = await download(APATH); } catch (e) { /* 取れなくても続ける */ }
     setData(text, htext);
+    setSessions([st, at]);
     try {
       localStorage.setItem(LS.c, text);
       if (htext) localStorage.setItem(LS.h, htext);
     } catch (e) { /* 保存できなくても続ける */ }
+    try { if (st || at) localStorage.setItem(LS.s, JSON.stringify([st, at])); } catch (e) { /* 保存できなくても続ける */ }
     renderAll();
   } catch (e) {
     $('msg').textContent = String(e.message || e);
@@ -447,6 +522,8 @@ $('tabs').addEventListener('click', e => {
 });
 $('app').addEventListener('click', e => {
   const b = e.target;
+  const trow = b.closest ? b.closest('tr[data-n]') : null;
+  if (trow) { const n = +trow.dataset.n; S.open = S.open === n ? null : n; renderList(); return; }
   if (b.dataset.m) { S.metric = b.dataset.m; S.sel = null; renderGraph(); }
   else if (b.dataset.g) { S.gran = b.dataset.g; S.sel = null; renderGraph(); }
 });
@@ -454,9 +531,10 @@ $('app').addEventListener('change', e => {
   const k = e.target.dataset.d;
   if (k === 'g') { S.days = +e.target.value; S.gm = 0; S.sel = null; renderGraph(); }
   if (k === 'gm') { S.gm = +e.target.value; S.sel = null; renderGraph(); }
-  if (k === 'w') { S.wdays = +e.target.value; S.wsel = null; renderWeight(); }
-  if (k === 'ly') { S.ly = +e.target.value; S.lm = 0; renderList(); window.scrollTo(0, 0); }
-  if (k === 'lm') { S.lm = +e.target.value; renderList(); window.scrollTo(0, 0); }
+  if (k === 'w') { S.wdays = +e.target.value; S.wm = 0; S.wsel = null; renderWeight(); }
+  if (k === 'wm') { S.wm = +e.target.value; S.wsel = null; renderWeight(); }
+  if (k === 'ly') { S.ly = +e.target.value; S.lm = 0; S.open = null; renderList(); window.scrollTo(0, 0); }
+  if (k === 'lm') { S.lm = +e.target.value; S.open = null; renderList(); window.scrollTo(0, 0); }
 });
 let rz = 0;
 window.addEventListener('resize', () => {
@@ -477,7 +555,7 @@ window.addEventListener('resize', () => {
   }
   if (!localStorage.getItem(LS.r)) { showLogin(); return; }
   showApp();
-  try { const c = localStorage.getItem(LS.c); if (c) { setData(c, localStorage.getItem(LS.h)); renderAll(); } } catch (e) { /* 壊れた保存データは無視 */ }
+  try { const c = localStorage.getItem(LS.c); if (c) { setData(c, localStorage.getItem(LS.h)); const sc = localStorage.getItem(LS.s); if (sc) setSessions(JSON.parse(sc)); renderAll(); } } catch (e) { /* 壊れた保存データは無視 */ }
   refresh();
 })();
 </script>
