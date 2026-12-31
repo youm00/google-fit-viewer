@@ -38,6 +38,14 @@ th:first-child,td:first-child{text-align:left}
 tbody tr[data-n]{cursor:pointer}
 tr.det td{white-space:normal;text-align:left;background:var(--bg)}
 .det .li{flex-wrap:wrap}
+button.ico{padding:5px 8px;line-height:0}
+#settings{position:fixed;inset:0;z-index:10;background:rgba(0,0,0,.45);display:flex;align-items:flex-start;justify-content:center;padding:max(24px,env(safe-area-inset-top)) 12px 12px;overflow:auto}
+#settings .panel{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:14px;width:100%;max-width:480px}
+#settings .ph{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+#settings .ph h2{font-size:16px;margin:0}
+#settings h3{margin:14px 0 6px;font-size:14px}
+#settings .btns{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0}
+button.danger{color:var(--er);border-color:var(--er)}
 th{position:sticky;top:0;background:var(--sf);font-size:12px;color:var(--mu)}
 canvas{width:100%;display:block;touch-action:pan-y}
 .sel{min-height:22px;font-weight:700}
@@ -48,7 +56,7 @@ canvas{width:100%;display:block;touch-action:pan-y}
 <body>
 <header>
   <h1>Google Fit Viewer</h1>
-  <div id="hbtn" hidden><button id="bref">更新</button> <button id="bout">ログアウト</button></div>
+  <div id="hbtn" hidden><button id="bref">更新</button> <button id="bset" class="ico" aria-label="設定" title="設定"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></button></div>
 </header>
 <main>
   <div id="info"></div>
@@ -68,10 +76,25 @@ canvas{width:100%;display:block;touch-action:pan-y}
     <section id="t-weight" hidden></section>
   </div>
 </main>
+<div id="settings" hidden>
+  <div class="panel">
+    <div class="ph"><h2>設定</h2><button id="sclose">閉じる</button></div>
+    <h3>データのエクスポート</h3>
+    <div class="note">Excel で開ける CSV(UTF-8)で保存します。いま画面に表示しているデータ(過去データ・推定値を含む)が対象です。</div>
+    <div class="btns">
+      <button id="xdaily">日別データ(CSV)</button>
+      <button id="xsess">運動セッション(CSV)</button>
+    </div>
+    <div class="note" id="xinfo"></div>
+    <h3>アカウント</h3>
+    <div class="btns"><button id="sout" class="danger">ログアウト</button></div>
+    <div class="note">ログアウトすると、この端末に保存した表示用のデータも消えます。</div>
+  </div>
+</div>
 <script>
 'use strict';
 // ★ Dropbox App Console の「App key」に書き換える
-const APP_KEY = '0xfisab2ur4fodq';
+const APP_KEY = 'ここにApp keyを入れる';
 const WORKER = 'https://fit-viewer-auth.youm00.workers.dev';
 const REDIRECT = 'https://youm00.github.io/google-fit-viewer/';
 const DPATH = '/daily.json';
@@ -509,9 +532,72 @@ function startLogin() {
     encodeURIComponent(REDIRECT) + '&token_access_type=offline';
 }
 
+// ---------- 設定・エクスポート ----------
+const csvCell = v => {
+  if (v == null) return '';
+  const s = String(v);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+};
+const csvLine = a => a.map(csvCell).join(',');
+const isoDay = n => dd(n).toISOString().slice(0, 10);
+const rnd = (v, d) => v == null ? '' : +(+v).toFixed(d);
+const stamp = () => { const t = new Date(); return t.getFullYear() + String(t.getMonth() + 1).padStart(2, '0') + String(t.getDate()).padStart(2, '0'); };
+function saveCsv(name, lines) {
+  // 先頭に BOM を付けて、Excel で開いたときに日本語が文字化けしないようにする
+  const blob = new Blob(['\ufeff' + lines.join('\r\n') + '\r\n'], {type: 'text/csv;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+function exportInfo(msg) {
+  const ns = [...SM.values()].reduce((a, v) => a + v.length, 0);
+  $('xinfo').textContent = msg || ('日別データ ' + rows.length + '日分 ・ 運動セッション ' + (SM_LOADED ? ns + '件' : '(読み込めていません)'));
+}
+function exportDaily() {
+  if (!rows.length) { exportInfo('日別データがありません'); return; }
+  const byN = new Map(rows.map(r => [r.n, r]));
+  const lines = [csvLine(['日付', '歩数', '距離_km', '総消費_kcal', '活動_kcal', '活動_kcal_推定', '基礎代謝_kcal', '基礎代謝_引継ぎ', '体重_kg', '歩数距離_推定', '運動回数', '運動時間_分'])];
+  const last = rows[rows.length - 1].n;
+  for (let n = rows[0].n; n <= last; n++) {
+    const r = byN.get(n) || {};
+    const ss = SM.get(n) || [];
+    const mins = ss.reduce((a, w) => a + (w.t - w.f), 0) / 60000;
+    lines.push(csvLine([isoDay(n), r.s == null ? '' : r.s, r.m == null ? '' : rnd(r.m / 1000, 3), rnd(r.t, 1), rnd(r.a, 1),
+      r.a == null ? rnd(r.ae, 1) : '', rnd(r.b2, 1), r.bc ? 1 : '', rnd(r.w, 1), r.e ? 1 : '',
+      SM_LOADED ? ss.length : '', SM_LOADED ? Math.round(mins) : '']));
+  }
+  saveCsv('google-fit-daily_' + stamp() + '.csv', lines);
+  exportInfo('日別データ ' + (last - rows[0].n + 1) + '日分の CSV を保存しました(今日の値は途中経過です)');
+}
+function exportSessions() {
+  if (!SM_LOADED) { exportInfo('運動セッションのデータを読み込めていません(sessions.json がありません)'); return; }
+  const lines = [csvLine(['日付', '開始', '終了', '種類', '時間_分', '歩数', '距離_km', 'カロリー_kcal', 'カロリーの種類', 'ハートポイント'])];
+  let cnt = 0;
+  for (const n of [...SM.keys()].sort((a, b) => a - b)) {
+    for (const w of SM.get(n)) {
+      cnt++;
+      lines.push(csvLine([isoDay(n), hmj(w.f), hmj(w.t), WL[w.y] || w.y, Math.round((w.t - w.f) / 60000),
+        w.s == null ? '' : Math.round(w.s), w.m == null ? '' : rnd(w.m / 1000, 3), rnd(w.k, 1),
+        w.c ? '消費(基礎代謝を含む)' : '活動(基礎代謝を除く)', w.h == null ? '' : w.h]));
+    }
+  }
+  saveCsv('google-fit-sessions_' + stamp() + '.csv', lines);
+  exportInfo('運動セッション ' + cnt + '件の CSV を保存しました');
+}
+const openSettings = () => { exportInfo(); $('settings').hidden = false; };
+const closeSettings = () => { $('settings').hidden = true; };
+$('bset').onclick = openSettings;
+$('sclose').onclick = closeSettings;
+$('settings').addEventListener('click', e => { if (e.target === $('settings')) closeSettings(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSettings(); });
+$('xdaily').onclick = exportDaily;
+$('xsess').onclick = exportSessions;
+
 $('blogin').onclick = startLogin;
 $('bref').onclick = refresh;
-$('bout').onclick = () => { if (confirm('ログアウトしますか?(この端末の保存データも消えます)')) logout(); };
+$('sout').onclick = () => { if (confirm('ログアウトしますか?(この端末の保存データも消えます)')) { closeSettings(); logout(); } };
 $('tabs').addEventListener('click', e => {
   const t = e.target.dataset.t; if (!t) return;
   S.tab = t;
